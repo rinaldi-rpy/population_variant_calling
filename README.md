@@ -87,6 +87,12 @@ PATHS_WITH_FILES:
 
 
 ## Execution
+### Activate environment on ABGSC Servers
+activating the environment are available on this server and to activate can run:
+
+```bash
+conda activate /mnt/abgclust/conda/envs/population_variant_calling/
+```
 
 ### Dry Run
 
