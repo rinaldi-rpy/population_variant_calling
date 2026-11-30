@@ -37,16 +37,16 @@ The pipeline implements the following main steps:
    Automated indexing of the reference genome using `samtools` and `bwa-mem2`.
 
 3. **Read Mapping**  
-   Alignment with `bwa-mem2`, streamed through `samblaster` for duplicate marking.
+   Each FASTQ pair (lane/run) is aligned with `bwa-mem2`, streamed through `samblaster -r` (duplicates are **removed**) and coordinate-sorted with `samtools sort` in one pipe. Read groups are `ID=<unit>`, `SM=<animal>`.
 
 4. **Post-processing**  
-   Merging of library lanes, coordinate sorting, and BAM indexing using `samtools`.
+   All lanes of one animal are merged into one BAM (`samtools merge`) and indexed.
 
 5. **Quality Control**  
    Mapping statistics and coverage assessment using `Qualimap BamQC`.
 
 6. **Variant Calling**  
-   Parallelized variant calling with `FreeBayes` across genomic regions, followed by filtering with `vcffilter` (QUAL > 20).
+   The genome is split into `NUM_CHUNKS` blocks of 100 kb regions. Each block is one SLURM job running `freebayes-parallel` on `FB_THREADS` cores. Blocks are concatenated with `bcftools concat` and filtered with `vcffilter` (QUAL > 20). A failed region fails its job, so only that block is re-run.
 
 ## Setup and Configuration
 
@@ -62,7 +62,8 @@ Ensure the following tools are available in your environment (recommended via Co
 - qualimap  
 - freebayes  
 - vcflib  
-- htslib  
+- htslib / bcftools  
+- GNU parallel  
 ## Workflow overview
 
 ![Workflow DAG](dag.png)
@@ -76,65 +77,160 @@ Example configuration:
 
 ```yaml
 OUTDIR: "results/"
-ASSEMBLY: "/path/to/reffrence.fa"
-GFF_FILE: "/path/to/reffrence.gff3"
+ASSEMBLY: "/path/to/reference.fa"
 PREFIX: "prefix"
-NUM_CHRS: 30
 PATHS_WITH_FILES:
   group1: "/path/to/raw_fastq_data1"
   group2: "/path/to/raw_fastq_data2"
+NUM_CHUNKS: 100   # number of FreeBayes jobs
+FB_THREADS: 8     # cores per FreeBayes job
 ```
+
+Expected FASTQ layout (one folder per animal; an animal may have several pairs, which are merged):
+
+```
+raw_fastq_data1/
+  SAPI01/
+    SAPI01_FC1_L1_1.fq.gz   SAPI01_FC1_L1_2.fq.gz
+    SAPI01_FC1_L2_1.fq.gz   SAPI01_FC1_L2_2.fq.gz
+  SAPI02/
+    SAPI02_FC3_L1_1.fq.gz   SAPI02_FC3_L1_2.fq.gz
+```
+
+Files must end in `_1` / `_2` (`.fq.gz`, `.fastq.gz`, `.fq`, `.fastq`). The pipeline stops with an error if a file has no mate.
 
 
 ## Execution
-### Activate environment on ABGSC Servers
-activating the environment are available on this server and to activate can run:
+
+Run all commands from the repository folder (where `Snakefile` and `config.yaml` are). Output goes to `OUTDIR`.
+
+### 1. Activate the environment
+
+On the ABGSC servers the environment is already installed:
 
 ```bash
 conda activate /mnt/abgclust/conda/envs/population_variant_calling/
 ```
 
-### Dry Run
+Elsewhere, create it from `environment.yml`:
 
-Always validate the workflow before execution:
+```bash
+conda env create -f environment.yml
+conda activate population_var_calling
+```
+
+### 2. Dry run (always do this first)
 
 ```bash
 snakemake -np
 ```
-Local Execution
-Run the pipeline locally using a defined number of cores:
+
+Check the `[INFO]` line (number of animals and FASTQ pairs) and the job table. An unpaired FASTQ file stops here with an error.
+
+### 3a. Local execution
 
 ```bash
 snakemake --cores 24
 ```
-SLURM (HPC) Execution
-For execution on an HPC cluster with SLURM:
-```bash
-snakemake \
-  --jobs 20 \
-  --latency-wait 60 \
-  --rerun-incomplete \
-  --keep-going \
-  --cluster-cancel scancel \
-  --cluster "sbatch --spread-job -p main -c {threads} --mem=16000M -o logs_slurm/%x_%j.out -e logs_slurm/%x_%j.err"
+
+### 3b. SLURM (HPC) execution — recommended
+
+The SLURM settings live in `profiles/slurm/config.yaml`. Every rule submits its own job, requesting the CPUs (`threads`) and memory (`mem_mb`) defined in the `Snakefile`:
+
+```yaml
+cluster: "sbatch --parsable -p main -c {threads} --mem={resources.mem_mb}M -J {rule} -o logs_slurm/%x_%j.out -e logs_slurm/%x_%j.err"
+cluster-cancel: scancel   # Ctrl+C cancels all running SLURM jobs
+jobs: 50                  # max jobs in the queue at the same time
+latency-wait: 60
+rerun-incomplete: true
+keep-going: true
 ```
-Output Structure
-All results are organized within the directory specified by OUTDIR:
 
-trimmed_reads/
-Cleaned FASTQ files and fastp HTML/JSON reports.
+Edit the partition (`-p main`), add a time limit (e.g. `-t 3-00:00:00`) or change `jobs` to fit your cluster.
 
-processed_reads/
-Final sorted and indexed BAM files (*.sorted.bam).
+**Step 1: dry run with the profile**
 
-mapping_stats/
-Qualimap reports and a consolidated sample_quality_summary.tsv.
+```bash
+snakemake --profile profiles/slurm -n
+```
 
-results/variant_calling/
-Final population VCF file ({PREFIX}.vcf.gz) and index.
+**Step 2: start the run**
 
-logs_slurm/
-Standard output and error logs from SLURM jobs.
+Snakemake itself is a small controller process that must keep running until all jobs finish. Start it inside `tmux` (or `screen`) so it survives closing your SSH session:
+
+```bash
+tmux new -s pipeline
+conda activate /mnt/abgclust/conda/envs/population_variant_calling/
+snakemake --profile profiles/slurm
+# detach: Ctrl+B then D      re-attach later: tmux attach -t pipeline
+```
+
+Alternatively, submit the controller as its own SLURM job:
+
+```bash
+mkdir -p logs_slurm
+sbatch -p main -c 1 --mem=4G -J smk_controller -o logs_slurm/controller_%j.out \
+  --wrap "snakemake --profile profiles/slurm"
+```
+
+Light rules (`samtools_faidx`, `create_bam_list`, `split_regions`, `qualimap_summary`) run inside the controller, not as separate jobs.
+
+**Step 3: monitor**
+
+```bash
+squeue -u $USER                          # jobs in the queue (job name = rule name)
+ls <OUTDIR>/logs_slurm/                  # SLURM stdout/stderr per job
+ls <OUTDIR>/logs/                        # tool logs per rule/sample (fastp, bwa_map, freebayes, ...)
+tail -f <OUTDIR>/.snakemake/log/*.log    # controller progress
+```
+
+**Step 4: resume after a failure or cancellation**
+
+Fix the cause (see `logs/` and `logs_slurm/`), then run the same command again. Finished outputs are kept; only missing or incomplete jobs are re-run. If Snakemake reports a locked directory (e.g. after the controller was killed):
+
+```bash
+snakemake --unlock
+snakemake --profile profiles/slurm
+```
+
+#### Resources per job
+
+| Rule | Jobs | CPUs | Memory |
+|---|---|---|---|
+| `bwa_index` | 1 | 1 | 80 GB |
+| `fastp_trim` | 1 per FASTQ pair | 8 | 8 GB |
+| `bwa_map` (map + dedup + sort) | 1 per FASTQ pair | 16 | 32 GB |
+| `merge_units` | 1 per animal | 4 | 4 GB |
+| `samtools_index` | 1 per animal | 4 | 2 GB |
+| `qualimap_report` | 1 per animal | 8 | 18 GB |
+| `freebayes_chunk` | `NUM_CHUNKS` | `FB_THREADS` | `FB_THREADS` × 4 GB |
+| `gather_vcf` | 1 | 2 | 4 GB |
+
+Change `threads:` / `resources: mem_mb` in the `Snakefile` if a job runs out of memory or your nodes are smaller. `bwa_index` is skipped when the index files already exist next to the reference.
+
+#### Tuning FreeBayes
+
+FreeBayes is the slowest step. The genome is split into `NUM_CHUNKS` blocks of equal size; each block is one SLURM job using `FB_THREADS` cores. More chunks = more, shorter jobs (better when the queue has many free nodes); fewer chunks = fewer, longer jobs. Values can be overridden without editing `config.yaml`:
+
+```bash
+snakemake --profile profiles/slurm --config NUM_CHUNKS=200 FB_THREADS=4
+```
+
+Note: changing `NUM_CHUNKS` after FreeBayes has started re-runs all FreeBayes jobs.
+
+## Output Structure
+
+All results are organized within the directory specified by `OUTDIR`:
+
+| Folder | Content |
+|---|---|
+| `trimmed_reads/<animal>/` | fastp HTML/JSON reports (trimmed FASTQ files are temporary) |
+| `processed_reads/` | Final sorted, deduplicated and indexed BAM per animal (`<animal>.sorted.bam`) |
+| `mapping_stats/` | Qualimap reports and `sample_quality_summary.tsv` |
+| `results/variant_calling/` | Final population VCF (`<PREFIX>.vcf.gz`) and index |
+| `regions/` | Region lists of each FreeBayes chunk |
+| `logs/` | Tool logs per rule and sample |
+| `logs_slurm/` | SLURM stdout/stderr per job |
 
 ## Usage (Downstream Analysis)
 

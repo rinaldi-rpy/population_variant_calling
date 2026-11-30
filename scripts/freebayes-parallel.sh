@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 # from https://github.com/freebayes/freebayes/blob/master/scripts/freebayes-parallel
+# Modified: fail if any freebayes region job fails (pipefail + parallel --halt)
+set -euo pipefail
 
 if [ $# -lt 3 ];
 then
@@ -23,7 +25,7 @@ then
     echo "    bamtools coverage -in aln.bam | coverage_to_regions.py ref.fa.fai 500 >ref.fa.500.regions"
     echo "    freebayes-parallel ref.fa.500.regions 36 -f ref.fa aln.bam >out.vcf"
     echo
-    exit
+    exit 1
 fi
 
 regionsfile=$1
@@ -36,6 +38,6 @@ command=("freebayes" "$@")
 (
 #$command | head -100 | grep "^#" # generate header
 # iterate over regions using gnu parallel to dispatch jobs
-cat "$regionsfile" | parallel -k -j "$ncpus" "${command[@]}" --region {}
+parallel -k --halt now,fail=1 -j "$ncpus" "${command[@]}" --region {} < "$regionsfile"
 ) | vcffirstheader \
     | vcfstreamsort -w 1000 | vcfuniq # remove duplicates at region edges
