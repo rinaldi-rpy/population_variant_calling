@@ -109,7 +109,7 @@ Run all commands from the repository folder (where `Snakefile` and `config.yaml`
 On the ABGSC servers the environment is already installed:
 
 ```bash
-conda activate /mnt/abgclust/conda/envs/population_variant_calling/
+conda activate /cluster/apps/envs/population_variant_calling/
 ```
 
 Elsewhere, create it from `environment.yml`:
@@ -141,7 +141,7 @@ The full command:
 
 ```bash
 snakemake \
-  --jobs 50 \
+  --jobs 5 \
   --latency-wait 60 \
   --rerun-incomplete \
   --keep-going \
@@ -182,10 +182,9 @@ Add `-n` to the full command above. Nothing is submitted; Snakemake only lists t
 The controller must keep running until all jobs finish. Start it inside `tmux` (or `screen`) so it survives closing your SSH session:
 
 ```bash
-tmux new -s pipeline
-conda activate /mnt/abgclust/conda/envs/population_variant_calling/
+conda activate /cluster/apps/envs/population_variant_calling/
 snakemake \
-  --jobs 50 \
+  --jobs 5 \
   --latency-wait 60 \
   --rerun-incomplete \
   --keep-going \
