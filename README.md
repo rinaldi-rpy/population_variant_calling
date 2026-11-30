@@ -135,42 +135,80 @@ snakemake --cores 24
 
 ### 3b. SLURM (HPC) execution — recommended
 
-The SLURM settings live in `profiles/slurm/config.yaml`. Every rule submits its own job, requesting the CPUs (`threads`) and memory (`mem_mb`) defined in the `Snakefile`:
+Snakemake runs as a small controller process and submits **every rule as its own `sbatch` job**. Each job requests the CPUs (`threads`) and memory (`mem_mb`) defined for that rule in the `Snakefile` (see the table below).
 
-```yaml
-cluster: "sbatch --parsable -p main -c {threads} --mem={resources.mem_mb}M -J {rule} -o logs_slurm/%x_%j.out -e logs_slurm/%x_%j.err"
-cluster-cancel: scancel   # Ctrl+C cancels all running SLURM jobs
-jobs: 50                  # max jobs in the queue at the same time
-latency-wait: 60
-rerun-incomplete: true
-keep-going: true
-```
-
-Edit the partition (`-p main`), add a time limit (e.g. `-t 3-00:00:00`) or change `jobs` to fit your cluster.
-
-**Step 1: dry run with the profile**
+The full command:
 
 ```bash
-snakemake --profile profiles/slurm -n
+snakemake \
+  --jobs 50 \
+  --latency-wait 60 \
+  --rerun-incomplete \
+  --keep-going \
+  --printshellcmds \
+  --cluster-cancel scancel \
+  --cluster "sbatch --parsable -p main -c {threads} --mem={resources.mem_mb}M -J {rule} -o logs_slurm/%x_%j.out -e logs_slurm/%x_%j.err"
 ```
+
+| Option | Meaning |
+|---|---|
+| `--jobs 50` | Maximum number of SLURM jobs queued/running at the same time. Lower it if your cluster limits jobs per user. |
+| `--latency-wait 60` | Wait up to 60 s for output files to appear after a job finishes (shared file systems can be slow). Prevents false "missing output" errors. |
+| `--rerun-incomplete` | Re-run jobs whose output is incomplete (e.g. a job killed mid-way), instead of stopping with an error. |
+| `--keep-going` | If one job fails, keep running all jobs that do not depend on it (other animals, other FreeBayes chunks). |
+| `--printshellcmds` | Print the shell command of every job in the controller log. |
+| `--cluster-cancel scancel` | Pressing Ctrl+C on the controller cancels all its running SLURM jobs. |
+| `--cluster "sbatch ..."` | Template used to submit each job. Snakemake fills in the placeholders per job. |
+
+Inside the `sbatch` template:
+
+| Part | Meaning |
+|---|---|
+| `--parsable` | `sbatch` prints only the job ID, so Snakemake can track and cancel the job. |
+| `-p main` | Partition. Change to your cluster's partition. |
+| `-c {threads}` | CPUs for the job, taken from the rule's `threads:`. |
+| `--mem={resources.mem_mb}M` | Memory for the job, taken from the rule's `resources: mem_mb`. |
+| `-J {rule}` | Job name = rule name (visible in `squeue`). |
+| `-o` / `-e logs_slurm/%x_%j.out/.err` | SLURM stdout/stderr per job (`%x` = job name, `%j` = job ID), saved under `OUTDIR/logs_slurm/`. |
+
+To add a time limit, put e.g. `-t 3-00:00:00` inside the `sbatch` template.
+
+**Step 1: dry run**
+
+Add `-n` to the full command above. Nothing is submitted; Snakemake only lists the jobs it would run.
 
 **Step 2: start the run**
 
-Snakemake itself is a small controller process that must keep running until all jobs finish. Start it inside `tmux` (or `screen`) so it survives closing your SSH session:
+The controller must keep running until all jobs finish. Start it inside `tmux` (or `screen`) so it survives closing your SSH session:
 
 ```bash
 tmux new -s pipeline
 conda activate /mnt/abgclust/conda/envs/population_variant_calling/
-snakemake --profile profiles/slurm
+snakemake \
+  --jobs 50 \
+  --latency-wait 60 \
+  --rerun-incomplete \
+  --keep-going \
+  --printshellcmds \
+  --cluster-cancel scancel \
+  --cluster "sbatch --parsable -p main -c {threads} --mem={resources.mem_mb}M -J {rule} -o logs_slurm/%x_%j.out -e logs_slurm/%x_%j.err"
 # detach: Ctrl+B then D      re-attach later: tmux attach -t pipeline
 ```
 
-Alternatively, submit the controller as its own SLURM job:
+Alternatively, submit the controller itself as a small SLURM job (it only needs 1 CPU; it submits the real jobs):
 
 ```bash
 mkdir -p logs_slurm
-sbatch -p main -c 1 --mem=4G -J smk_controller -o logs_slurm/controller_%j.out \
-  --wrap "snakemake --profile profiles/slurm"
+sbatch -p main -c 1 --mem=4G -J smk_controller -o logs_slurm/controller_%j.out --wrap '
+snakemake \
+  --jobs 50 \
+  --latency-wait 60 \
+  --rerun-incomplete \
+  --keep-going \
+  --printshellcmds \
+  --cluster-cancel scancel \
+  --cluster "sbatch --parsable -p main -c {threads} --mem={resources.mem_mb}M -J {rule} -o logs_slurm/%x_%j.out -e logs_slurm/%x_%j.err"
+'
 ```
 
 Light rules (`samtools_faidx`, `create_bam_list`, `split_regions`, `qualimap_summary`) run inside the controller, not as separate jobs.
@@ -186,12 +224,7 @@ tail -f <OUTDIR>/.snakemake/log/*.log    # controller progress
 
 **Step 4: resume after a failure or cancellation**
 
-Fix the cause (see `logs/` and `logs_slurm/`), then run the same command again. Finished outputs are kept; only missing or incomplete jobs are re-run. If Snakemake reports a locked directory (e.g. after the controller was killed):
-
-```bash
-snakemake --unlock
-snakemake --profile profiles/slurm
-```
+Fix the cause (see `logs/` and `logs_slurm/`), then run the same full command again. Finished outputs are kept; only missing or incomplete jobs are re-run. If Snakemake reports a locked directory (e.g. after the controller was killed), run `snakemake --unlock` first, then the full command again.
 
 #### Resources per job
 
@@ -210,10 +243,13 @@ Change `threads:` / `resources: mem_mb` in the `Snakefile` if a job runs out of 
 
 #### Tuning FreeBayes
 
-FreeBayes is the slowest step. The genome is split into `NUM_CHUNKS` blocks of equal size; each block is one SLURM job using `FB_THREADS` cores. More chunks = more, shorter jobs (better when the queue has many free nodes); fewer chunks = fewer, longer jobs. Values can be overridden without editing `config.yaml`:
+FreeBayes is the slowest step. The genome is split into `NUM_CHUNKS` blocks of equal size; each block is one SLURM job using `FB_THREADS` cores. More chunks = more, shorter jobs (better when the queue has many free nodes); fewer chunks = fewer, longer jobs. Values can be overridden without editing `config.yaml`. Add `--config` to the full SLURM command, e.g.:
 
 ```bash
-snakemake --profile profiles/slurm --config NUM_CHUNKS=200 FB_THREADS=4
+snakemake --config NUM_CHUNKS=200 FB_THREADS=4 \
+  --jobs 50 --latency-wait 60 --rerun-incomplete --keep-going --printshellcmds \
+  --cluster-cancel scancel \
+  --cluster "sbatch --parsable -p main -c {threads} --mem={resources.mem_mb}M -J {rule} -o logs_slurm/%x_%j.out -e logs_slurm/%x_%j.err"
 ```
 
 Note: changing `NUM_CHUNKS` after FreeBayes has started re-runs all FreeBayes jobs.
