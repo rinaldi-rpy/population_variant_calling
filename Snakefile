@@ -1,127 +1,140 @@
 configfile: "config.yaml"
 import os
-from snakemake.utils import makedirs
+import re
+import sys
 
 #############################################
 # Integrated Population Mapping + Variant Calling
 # Author : Rizal (based on Carolina Pita Barros, WUR)
-# Mode   : Local real-run
+# Mode   : Local / SLURM
 # Date   : 2025
 #############################################
 
 # --- Setup ---
-if "OUTDIR" in config:
-    print("\n[INFO] Saving to", config["OUTDIR"], "\n")
-    workdir: config["OUTDIR"]
-
-makedirs("logs_slurm")
-
-ASSEMBLY   = config["ASSEMBLY"]
-GFF_FILE   = config["GFF_FILE"]
+# Resolve input paths BEFORE `workdir:` so relative paths in config.yaml
+# stay relative to the directory snakemake is launched from.
+ASSEMBLY   = os.path.abspath(config["ASSEMBLY"])
+PATHS      = [os.path.abspath(p) for p in config["PATHS_WITH_FILES"].values()]
 PREFIX     = config["PREFIX"]
-NUM_CHRS   = config["NUM_CHRS"]
-PATHS      = config["PATHS_WITH_FILES"]
+NUM_CHUNKS = int(config.get("NUM_CHUNKS", 100))   # freebayes jobs (scatter)
+FB_THREADS = int(config.get("FB_THREADS", 8))     # cores per freebayes job
+SCRIPTS    = os.path.join(workflow.basedir, "scripts")
+
+workdir: config["OUTDIR"]
+os.makedirs("logs_slurm", exist_ok=True)
+
 
 # --- Step 1: Identify FASTQ files ---
-def define_to_map_together(given_path):
-    TO_MAP_TOGETHER, FULLPATHS, SAMPLES = [], [], []
-    possible_ext = [".fastq", ".fq.gz", ".fastq.gz", ".fq"]
-    for root, dirs, files in os.walk(given_path):
-        for name in files:
-            for ext in possible_ext:
-                if name.endswith(ext):
-                    fullpath = os.path.join(root, name)
-                    sample = fullpath.rsplit("/", 2)[1]
-                    name_sub = name.rsplit("_", 2)[0]
-                    if name_sub not in TO_MAP_TOGETHER:
-                        TO_MAP_TOGETHER.append(name_sub)
-                    FULLPATHS.append(fullpath)
-                    if sample not in SAMPLES:
-                        SAMPLES.append(sample)
-    return TO_MAP_TOGETHER, FULLPATHS, SAMPLES
+# Layout: <group_path>/<animal>/<unit>_1.fq.gz + <unit>_2.fq.gz
+# An animal may have several units (lanes/runs); each unit is trimmed and
+# mapped separately, then all units of one animal are merged into one BAM.
+FQ_PATTERN = re.compile(r"^(?P<unit>.+)_(?P<read>[12])\.(?:fq|fastq)(?:\.gz)?$")
 
-MAP, ALL_SAMPLES = {}, []
-for file in PATHS.values():
-    maptogether, fullpaths, samples = define_to_map_together(file)
-    for var in maptogether:
-        MAP[var] = [f for f in fullpaths if var in f]
-    ALL_SAMPLES += samples
+UNITS = {}      # unit -> {"sample": animal, "1": path_R1, "2": path_R2}
+for group_path in PATHS:
+    if not os.path.isdir(group_path):
+        raise ValueError(f"PATHS_WITH_FILES folder not found: {group_path}")
+    for root, dirs, files in os.walk(group_path):
+        dirs.sort()
+        for name in sorted(files):
+            m = FQ_PATTERN.match(name)
+            if not m:
+                continue
+            sample, unit, read = os.path.basename(root), m["unit"], m["read"]
+            entry = UNITS.setdefault(unit, {"sample": sample})
+            if entry["sample"] != sample:
+                raise ValueError(f"FASTQ unit '{unit}' found in two animals: "
+                                 f"{entry['sample']} and {sample}")
+            if read in entry:
+                raise ValueError(f"Duplicate R{read} for unit '{unit}': "
+                                 f"{entry[read]} and {os.path.join(root, name)}")
+            entry[read] = os.path.join(root, name)
+
+for unit, entry in UNITS.items():
+    if "1" not in entry or "2" not in entry:
+        raise ValueError(f"Unit '{unit}' ({entry['sample']}) has no R1/R2 pair: {entry}")
+
+ALL_SAMPLES = sorted({e["sample"] for e in UNITS.values()})
+SAMPLE_UNITS = {s: sorted(u for u, e in UNITS.items() if e["sample"] == s)
+                for s in ALL_SAMPLES}
+CHUNKS = [f"{i:04d}" for i in range(NUM_CHUNKS)]
+
+print(f"\n[INFO] Output dir : {config['OUTDIR']}", file=sys.stderr)
+print(f"[INFO] {len(ALL_SAMPLES)} animals, {len(UNITS)} FASTQ pairs\n", file=sys.stderr)
+
+wildcard_constraints:
+    sample = "[^/]+",
+    unit   = "[^/]+",
+    chunk  = r"\d+"
+
+localrules: all, samtools_faidx, create_bam_list, split_regions, qualimap_summary
 
 
 # --- Step 2: Workflow summary ---
 rule all:
     input:
-        # QC & Mapping
-        expand("mapping_stats/qualimap/{sample_merged}/genome_results.txt", sample_merged=ALL_SAMPLES),
+        expand("mapping_stats/qualimap/{sample}/genome_results.txt", sample=ALL_SAMPLES),
         "mapping_stats/sample_quality_summary.tsv",
-	f"results/variant_calling/{PREFIX}.vcf.gz"
-        # Variant calling & annotation
-        #f"results/final_VCF/{PREFIX}.gatk_annot.stats",  
-        #f"results/PCA/{PREFIX}_PCA.pdf",
-	#f"results/hwe/{PREFIX}.hwe.tsv"
+        f"results/variant_calling/{PREFIX}.vcf.gz",
 
 
 # ============================================================
-# =============== MAPPING STAGE (BWA + SAMTOOLS) =============
+# =============== REFERENCE INDEXING =========================
 # ============================================================
 rule samtools_faidx:
     input:
         ASSEMBLY
     output:
         f"{ASSEMBLY}.fai"
-    message:
-        "Indexing reference FASTA with samtools faidx"
     shell:
         "samtools faidx {input}"
+
 rule bwa_index:
     input:
         ref = ASSEMBLY,
         fai = rules.samtools_faidx.output
     output:
         multiext(ASSEMBLY, ".amb", ".ann", ".bwt.2bit.64", ".pac", ".0123")
-    message:
-        "Building BWA index"
+    resources:
+        mem_mb = 80000          # bwa-mem2 index needs ~28 x genome size
+    log:
+        "logs/bwa_index.log"
     shell:
-        "bwa-mem2 index {input.ref}"
+        "bwa-mem2 index {input.ref} > {log} 2>&1"
 
 
-def create_input_names(wildcards):
-    return MAP[wildcards.sample]
 # ============================================================
-# =============== FASTP TRIMMING STAGE (NEW) =================
+# =============== TRIMMING + MAPPING (per unit) ==============
 # ============================================================
-
 rule fastp_trim:
     input:
-        reads = create_input_names
+        r1 = lambda wc: UNITS[wc.unit]["1"],
+        r2 = lambda wc: UNITS[wc.unit]["2"]
     output:
-        r1 = temp("trimmed_reads/{sample}_1.trimmed.fq.gz"),
-        r2 = temp("trimmed_reads/{sample}_2.trimmed.fq.gz"),
-        html = "trimmed_reads/{sample}_fastp.html",
-        json = "trimmed_reads/{sample}_fastp.json"
-    threads: 12
-    message:
-        "Running fastp on {wildcards.sample}"
+        r1   = temp("trimmed_reads/{sample}/{unit}_1.trimmed.fq.gz"),
+        r2   = temp("trimmed_reads/{sample}/{unit}_2.trimmed.fq.gz"),
+        html = "trimmed_reads/{sample}/{unit}_fastp.html",
+        json = "trimmed_reads/{sample}/{unit}_fastp.json"
+    threads: 8
+    resources:
+        mem_mb = 8000
+    log:
+        "logs/fastp/{sample}/{unit}.log"
     shell:
         """
-        mkdir -p trimmed_reads
         fastp \
-            -i {input.reads[0]} \
-            -I {input.reads[1]} \
-            -o {output.r1} \
-            -O {output.r2} \
+            -i {input.r1} -I {input.r2} \
+            -o {output.r1} -O {output.r2} \
             -w {threads} \
-            --html {output.html} \
-            --json {output.json} \
-            --cut_front \
-            --cut_tail \
-            --cut_window_size 4 \
-            --cut_mean_quality 20 \
+            --html {output.html} --json {output.json} \
+            --cut_front --cut_tail \
+            --cut_window_size 4 --cut_mean_quality 20 \
             --length_required 50 \
-            --detect_adapter_for_pe
+            --detect_adapter_for_pe > {log} 2>&1
         """
 
-
+# Map -> remove duplicates -> coordinate sort in one stream (no extra
+# unsorted BAM written to disk, no separate sort step).
 rule bwa_map:
     input:
         assembly = ASSEMBLY,
@@ -129,77 +142,71 @@ rule bwa_map:
         r1 = rules.fastp_trim.output.r1,
         r2 = rules.fastp_trim.output.r2
     output:
-        temp("mapped_reads/{sample}.bam")
-    threads: 12
-    message:
-        "Mapping {wildcards.sample} with bwa-mem2"
+        temp("mapped_reads/{sample}/{unit}.sorted.bam")
+    params:
+        rg = r"@RG\tID:{unit}\tSM:{sample}\tLB:{sample}\tPL:ILLUMINA",
+        sort_threads = 4
+    threads: 16
+    resources:
+        mem_mb = 32000
+    log:
+        "logs/bwa_map/{sample}/{unit}.log"
     shell:
         r"""
-        mkdir -p mapped_reads
-        sample="{wildcards.sample}"
-        echo "[Mapping] $sample"
-
-        bwa-mem2 mem -t {threads} \
-            -R "@RG\\tID:${{sample}}\\tSM:${{sample}}\\tPL:ILLUMINA" \
-            {input.assembly} {input.r1} {input.r2} 2>/dev/null \
-        | samblaster -r \
-        | samtools view -b -o {output}
+        bwa-mem2 mem -t {threads} -R '{params.rg}' \
+            {input.assembly} {input.r1} {input.r2} 2> {log} \
+        | samblaster -r 2>> {log} \
+        | samtools sort -@ {params.sort_threads} -m 2G \
+            -T {output}.tmp -o {output} - 2>> {log}
         """
 
-
-def create_names_to_merge(wildcards):
-    input_files = []
-    mapped_dir = expand("mapped_reads/{sample}.bam", sample=MAP.keys())
-    for file in mapped_dir:
-        file_nodir = os.path.basename(file)
-        if file_nodir.startswith(wildcards.sample_merged):
-            input_files.append(file)
-    return input_files
-
-rule merge_mapped:
+rule merge_units:
     input:
-        create_names_to_merge
+        lambda wc: expand("mapped_reads/{sample}/{unit}.sorted.bam",
+                          sample=wc.sample, unit=SAMPLE_UNITS[wc.sample])
     output:
-        temp("merged_reads/{sample_merged}.bam")
-    run:
-        shell("mkdir -p merged_reads")
-        if len(input) > 1:
-            shell("samtools merge -@ 12 {output} {input}")
-        else:
-            shell("mv {input} {output}")
- 	
-rule samtools_sort:
-    input:
-        "merged_reads/{sample_merged}.bam"
-    output:
-        "processed_reads/{sample_merged}.sorted.bam"
+        "processed_reads/{sample}.sorted.bam"
+    threads: 4
+    resources:
+        mem_mb = 4000
+    log:
+        "logs/merge/{sample}.log"
     shell:
-        """
-        mkdir -p processed_reads
-        samtools sort -m 2G -@ 12 -O bam {input} -o {output}
-        """
+        "samtools merge -f -@ {threads} -o {output} {input} > {log} 2>&1"
 
 rule samtools_index:
     input:
-        "processed_reads/{sample_merged}.sorted.bam"
+        "processed_reads/{sample}.sorted.bam"
     output:
-        "processed_reads/{sample_merged}.sorted.bam.bai"
+        "processed_reads/{sample}.sorted.bam.bai"
+    threads: 4
+    resources:
+        mem_mb = 2000
     shell:
-        "samtools index -@ 12 {input}"
+        "samtools index -@ {threads} {input}"
 
+
+# ============================================================
+# =============== MAPPING QC =================================
+# ============================================================
 rule qualimap_report:
     input:
-        bam = "processed_reads/{sample_merged}.sorted.bam",
-        bai = "processed_reads/{sample_merged}.sorted.bam.bai"
+        bam = "processed_reads/{sample}.sorted.bam",
+        bai = "processed_reads/{sample}.sorted.bam.bai"
     output:
-        "mapping_stats/qualimap/{sample_merged}/genome_results.txt"
+        "mapping_stats/qualimap/{sample}/genome_results.txt"
     params:
-        outdir = "mapping_stats/qualimap/{sample_merged}/"
+        outdir = "mapping_stats/qualimap/{sample}/"
+    threads: 8
+    resources:
+        mem_mb = 18000
+    log:
+        "logs/qualimap/{sample}.log"
     shell:
         """
-        mkdir -p mapping_stats/qualimap/{wildcards.sample_merged}
         unset DISPLAY
-        qualimap bamqc -bam {input.bam} --java-mem-size=14G -nt 12 -outformat PDF -outdir {params.outdir}
+        qualimap bamqc -bam {input.bam} --java-mem-size=16G -nt {threads} \
+            -outformat PDF -outdir {params.outdir} > {log} 2>&1
         """
 
 rule qualimap_summary:
@@ -207,46 +214,73 @@ rule qualimap_summary:
         expand("mapping_stats/qualimap/{sample}/genome_results.txt", sample=ALL_SAMPLES)
     output:
         "mapping_stats/sample_quality_summary.tsv"
-    params:
-        script = os.path.join(workflow.basedir, "scripts/create_qualimap_summary.sh")
     shell:
-        r"""
-        set -euo pipefail
-        bash {params.script}
-        """
+        "bash {SCRIPTS}/create_qualimap_summary.sh {output} {input}"
+
 
 # ============================================================
-# ============== VARIANT CALLING + ANNOTATION ================
+# =============== VARIANT CALLING (FreeBayes scatter) ========
 # ============================================================
-
 rule create_bam_list:
     input:
-        bam = expand("processed_reads/{sample_merged}.sorted.bam", sample_merged=ALL_SAMPLES),
-	bai = expand("processed_reads/{sample_merged}.sorted.bam.bai", sample_merged=ALL_SAMPLES)
+        bam = expand("processed_reads/{sample}.sorted.bam", sample=ALL_SAMPLES),
+        bai = expand("processed_reads/{sample}.sorted.bam.bai", sample=ALL_SAMPLES)
     output:
         "bam_list.txt"
-    shell:
-        """
-        realpath processed_reads/*.sorted.bam > {output}
-        """
+    run:
+        with open(output[0], "w") as fh:
+            fh.writelines(os.path.abspath(b) + "\n" for b in input.bam)
 
-rule var_calling_freebayes:
+# Split the genome into NUM_CHUNKS contiguous blocks of 100 kb regions.
+rule split_regions:
+    input:
+        fai = rules.samtools_faidx.output
+    output:
+        expand("regions/chunk_{chunk}.txt", chunk=CHUNKS)
+    params:
+        region_size = 100000
+    shell:
+        "python {SCRIPTS}/split_regions.py {input.fai} {params.region_size} regions/chunk_ {NUM_CHUNKS}"
+
+# One SLURM job per chunk; freebayes-parallel uses all cores of that job.
+rule freebayes_chunk:
     input:
         ref = ASSEMBLY,
-        bam = rules.create_bam_list.output
-    output:	
-        vcf = "results/variant_calling/{prefix}.vcf.gz",
-        idx = "results/variant_calling/{prefix}.vcf.gz.tbi"
-    params:
-        chunksize = 100000,
-        scripts_dir = os.path.join(workflow.basedir, "scripts")
+        fai = rules.samtools_faidx.output,
+        bams = rules.create_bam_list.output,
+        regions = "regions/chunk_{chunk}.txt"
+    output:
+        temp("results/variant_calling/chunks/{chunk}.vcf.gz")
+    threads: FB_THREADS
+    resources:
+        mem_mb = FB_THREADS * 4000
+    log:
+        "logs/freebayes/{chunk}.log"
     shell:
         """
-        mkdir -p results/variant_calling
-        {params.scripts_dir}/freebayes-parallel.sh <({params.scripts_dir}/fasta_generate_regions.py {input.ref}.fai {params.chunksize}) 24 \
-          -f {input.ref} -L {input.bam} \
-          --use-best-n-alleles 4 --min-base-quality 10 --min-alternate-fraction 0.2 \
-          --haplotype-length 0 --ploidy 2 --min-alternate-count 2 \
-        | vcffilter -f 'QUAL > 20' | bgzip -c > {output.vcf}
+        bash {SCRIPTS}/freebayes-parallel.sh {input.regions} {threads} \
+            -f {input.ref} -L {input.bams} \
+            --use-best-n-alleles 4 --min-base-quality 10 --min-alternate-fraction 0.2 \
+            --haplotype-length 0 --ploidy 2 --min-alternate-count 2 \
+            2> {log} | bgzip -c > {output}
+        """
+
+rule gather_vcf:
+    input:
+        expand("results/variant_calling/chunks/{chunk}.vcf.gz", chunk=CHUNKS)
+    output:
+        vcf = f"results/variant_calling/{PREFIX}.vcf.gz",
+        idx = f"results/variant_calling/{PREFIX}.vcf.gz.tbi"
+    threads: 2
+    resources:
+        mem_mb = 4000
+    log:
+        "logs/gather_vcf.log"
+    shell:
+        """
+        bcftools concat -Ov {input} 2> {log} \
+        | vcfuniq \
+        | vcffilter -f 'QUAL > 20' \
+        | bgzip -c > {output.vcf}
         tabix -p vcf {output.vcf}
         """

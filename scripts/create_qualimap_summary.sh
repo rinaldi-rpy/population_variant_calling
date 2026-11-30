@@ -1,20 +1,16 @@
-printf 'Sample\tMean coverage\tMapping rate\tMean mapping quality\n'> sample_quality_summary.tsv
+#!/usr/bin/env bash
+# usage: create_qualimap_summary.sh <output.tsv> <genome_results.txt>...
+set -euo pipefail
 
-for dir in mapping_stats/qualimap/*; do
-    if [ -d "$dir" ]; then
-        for sample in $dir; do
-            # echo $sample
-            if [ -d "$sample" ]; then
+out=$1
+shift
 
-                sample_name=$(echo $sample | awk -F '/' '{print $NF}')
+printf 'Sample\tMean coverage\tMapping rate\tMean mapping quality\n' > "$out"
 
-                mean_map_qual=$(grep "mean mapping quality" $sample/genome_results.txt | awk -F '=' '{print $NF}')
-                coverage=$(grep "mean coverage" $sample/genome_results.txt | awk -F '=' '{print $NF}')
-                map_rate=$(grep "number of mapped reads" $sample/genome_results.txt | awk -F '(' '{print $NF}' | grep -o '[0-9.%]\+')
-
-                printf '%s\t%s\t%s\t%s\n' $sample_name $coverage $map_rate $mean_map_qual >> mapping_stats/sample_quality_summary.tsv
- 
-            fi
-        done
-    fi
+for results in "$@"; do
+    sample_name=$(basename "$(dirname "$results")")
+    mean_map_qual=$(grep -m1 "mean mapping quality" "$results" | awk -F '=' '{gsub(/ /, "", $NF); print $NF}')
+    coverage=$(grep -m1 "mean coverage" "$results" | awk -F '=' '{gsub(/ /, "", $NF); print $NF}')
+    map_rate=$(grep -m1 "number of mapped reads" "$results" | awk -F '(' '{print $NF}' | grep -o '[0-9.%]\+')
+    printf '%s\t%s\t%s\t%s\n' "$sample_name" "$coverage" "$map_rate" "$mean_map_qual" >> "$out"
 done

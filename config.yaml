@@ -1,8 +1,12 @@
 OUTDIR: "results_analysis/"
+# Use absolute paths, or paths relative to the folder you launch snakemake from.
 ASSEMBLY: "reference/your_genome_reference.fa"
-GFF_FILE: "reference/your_annotation.gff3"
 PREFIX: "Project_Name"
-NUM_CHRS: 30
+# Each folder contains one sub-folder per animal with <unit>_1.fq.gz / <unit>_2.fq.gz.
+# An animal may have several pairs (lanes/runs); they are merged per animal.
 PATHS_WITH_FILES:
   group1: "path/to/raw_data/folder_1"
   group2: "path/to/raw_data/folder_2"
+# FreeBayes scatter: number of SLURM jobs and cores per job
+NUM_CHUNKS: 100
+FB_THREADS: 8

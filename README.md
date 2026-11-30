@@ -37,16 +37,16 @@ The pipeline implements the following main steps:
    Automated indexing of the reference genome using `samtools` and `bwa-mem2`.
 
 3. **Read Mapping**  
-   Alignment with `bwa-mem2`, streamed through `samblaster` for duplicate marking.
+   Each FASTQ pair (lane/run) is aligned with `bwa-mem2`, streamed through `samblaster -r` (duplicates are **removed**) and coordinate-sorted with `samtools sort` in one pipe. Read groups are `ID=<unit>`, `SM=<animal>`.
 
 4. **Post-processing**  
-   Merging of library lanes, coordinate sorting, and BAM indexing using `samtools`.
+   All lanes of one animal are merged into one BAM (`samtools merge`) and indexed.
 
 5. **Quality Control**  
    Mapping statistics and coverage assessment using `Qualimap BamQC`.
 
 6. **Variant Calling**  
-   Parallelized variant calling with `FreeBayes` across genomic regions, followed by filtering with `vcffilter` (QUAL > 20).
+   The genome is split into `NUM_CHUNKS` blocks of 100 kb regions. Each block is one SLURM job running `freebayes-parallel` on `FB_THREADS` cores. Blocks are concatenated with `bcftools concat` and filtered with `vcffilter` (QUAL > 20). A failed region fails its job, so only that block is re-run.
 
 ## Setup and Configuration
 
@@ -62,7 +62,8 @@ Ensure the following tools are available in your environment (recommended via Co
 - qualimap  
 - freebayes  
 - vcflib  
-- htslib  
+- htslib / bcftools  
+- GNU parallel  
 ## Workflow overview
 
 ![Workflow DAG](dag.png)
@@ -76,14 +77,27 @@ Example configuration:
 
 ```yaml
 OUTDIR: "results/"
-ASSEMBLY: "/path/to/reffrence.fa"
-GFF_FILE: "/path/to/reffrence.gff3"
+ASSEMBLY: "/path/to/reference.fa"
 PREFIX: "prefix"
-NUM_CHRS: 30
 PATHS_WITH_FILES:
   group1: "/path/to/raw_fastq_data1"
   group2: "/path/to/raw_fastq_data2"
+NUM_CHUNKS: 100   # number of FreeBayes jobs
+FB_THREADS: 8     # cores per FreeBayes job
 ```
+
+Expected FASTQ layout (one folder per animal; an animal may have several pairs, which are merged):
+
+```
+raw_fastq_data1/
+  SAPI01/
+    SAPI01_FC1_L1_1.fq.gz   SAPI01_FC1_L1_2.fq.gz
+    SAPI01_FC1_L2_1.fq.gz   SAPI01_FC1_L2_2.fq.gz
+  SAPI02/
+    SAPI02_FC3_L1_1.fq.gz   SAPI02_FC3_L1_2.fq.gz
+```
+
+Files must end in `_1` / `_2` (`.fq.gz`, `.fastq.gz`, `.fq`, `.fastq`). The pipeline stops with an error if a file has no mate.
 
 
 ## Execution
@@ -108,16 +122,11 @@ Run the pipeline locally using a defined number of cores:
 snakemake --cores 24
 ```
 SLURM (HPC) Execution
-For execution on an HPC cluster with SLURM:
+For execution on an HPC cluster with SLURM (settings in `profiles/slurm/config.yaml`; each job requests its own `threads` and `mem_mb`):
 ```bash
-snakemake \
-  --jobs 20 \
-  --latency-wait 60 \
-  --rerun-incomplete \
-  --keep-going \
-  --cluster-cancel scancel \
-  --cluster "sbatch --spread-job -p main -c {threads} --mem=16000M -o logs_slurm/%x_%j.out -e logs_slurm/%x_%j.err"
+snakemake --profile profiles/slurm
 ```
+Light rules (faidx, bam list, region split, summary) run on the login node.
 Output Structure
 All results are organized within the directory specified by OUTDIR:
 
@@ -132,6 +141,9 @@ Qualimap reports and a consolidated sample_quality_summary.tsv.
 
 results/variant_calling/
 Final population VCF file ({PREFIX}.vcf.gz) and index.
+
+logs/
+Per-rule tool logs (fastp, bwa_map, qualimap, freebayes, ...).
 
 logs_slurm/
 Standard output and error logs from SLURM jobs.

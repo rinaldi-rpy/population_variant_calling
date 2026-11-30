@@ -1,0 +1,10 @@
+# usage: snakemake --profile profiles/slurm
+cluster: "sbatch --parsable -p main -c {threads} --mem={resources.mem_mb}M -J {rule} -o logs_slurm/%x_%j.out -e logs_slurm/%x_%j.err"
+cluster-cancel: scancel
+jobs: 50
+latency-wait: 60
+rerun-incomplete: true
+keep-going: true
+printshellcmds: true
+default-resources:
+  - mem_mb=4000
