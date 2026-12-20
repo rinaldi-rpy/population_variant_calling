@@ -312,3 +312,9 @@ Where:
 ---
 
 QC is used only to guide threshold selection; the pipeline applies those thresholds for analysis.
+
+## Revision analyses (Veterinary World, VETWORLD-2026-09-459)
+
+The folder [`revision_analysis/`](revision_analysis/) contains the scripts of the analyses added in the revision of the
+Madura cattle manuscript (filtering, population structure, kinship, diversity and Ne, F_ST, ROH, XP-EHH, annotation
+and enrichment). See its README for inputs, software versions and usage.
